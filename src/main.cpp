@@ -60,9 +60,35 @@ uint8_t findTCA9554() {
   return 0;
 }
 
+// --- Non-blocking drill and homing state machine ---
+// Declared up here (rather than next to the state machine) so the web handlers
+// below can refuse requests while a cycle is running.
+enum DrillState {
+  DRILL_IDLE,
+  DRILL_START,
+  DRILL_Z_DOWN,
+  DRILL_Z_RETRACT,
+  DRILL_Z_HOME_START,
+  DRILL_Z_HOME_RUN,
+  DRILL_X_MOVE_START,
+  DRILL_X_MOVE_RUN,
+  DRILL_NEXT_ROW,
+  DRILL_FINISH_START,
+  DRILL_FINISH_X_MOVE,
+  DRILL_FINISH_X_HOME,
+  DRILL_DONE
+};
+DrillState drillState = DRILL_IDLE;
+
+// False if the TCA9554 relay expander was not found at boot. The machine still
+// brings up WiFi and the web UI so the fault is visible, but refuses to run a
+// cycle, because without the expander the drills would never switch on.
+bool tca9554Ok = false;
+
 uint8_t relayState = 0xFF; // All relays off (active low)
 
 void setRelay(uint8_t relay, bool on) {
+  if (!tca9554Ok) return; // No expander: nothing to drive
   if (on) relayState |= (1 << relay); // 1=on
   else relayState &= ~(1 << relay);  // 0=off
   Wire.beginTransmission(tca9554_address);
@@ -171,6 +197,16 @@ String getHTML() {
 }
 // OTA update handler
 void handleOTA() {
+  // The OTA download blocks loop() for the whole transfer and then reboots, so
+  // running it mid-cycle would freeze the axes mid-move, lose the Z origin, and
+  // leave the drill relay latched on through the restart (the TCA9554 output
+  // register survives an ESP32 reset). Only allow it from a standstill.
+  if (drillState != DRILL_IDLE) {
+    Serial.println("OTA refused: drilling cycle in progress");
+    server.send(409, "text/plain",
+                "Cycle in progress - wait for the machine to return to Idle before updating.");
+    return;
+  }
   String versionUrl = "https://raw.githubusercontent.com/RobF75/New-Drills/main/version.json";
   HTTPClient http;
   Serial.println("Checking for firmware update...");
@@ -262,6 +298,12 @@ void handleUpdate() {
 }
 
 void handleStart() {
+  if (!tca9554Ok) {
+    Serial.println("Start refused: TCA9554 relay expander not found");
+    server.send(409, "text/plain",
+                "Relay expander (TCA9554) not found - check I2C wiring. Cycle not started.");
+    return;
+  }
   webStartFlag = true;
   server.sendHeader("Location", "/");
   server.send(303);
@@ -385,35 +427,40 @@ void setup() {
   scanI2C();
   tca9554_address = findTCA9554();
   if (tca9554_address == 0) {
+    // Don't bail out of setup() here: carrying on brings up WiFi and the web
+    // server so the fault is visible on the status page. tca9554Ok stays false,
+    // which blocks the cycle from both the web button and the physical one.
     Serial.println("ERROR: TCA9554 not found at any expected address!");
     Serial.println("Please check I2C connections and device address.");
-    return;
-  }
-  Serial.print("TCA9554 found at address: 0x");
-  Serial.println(tca9554_address, HEX);
+    Serial.println("Continuing without relay control - drilling is disabled.");
+  } else {
+    tca9554Ok = true;
+    Serial.print("TCA9554 found at address: 0x");
+    Serial.println(tca9554_address, HEX);
 
-  // Configure TCA9554: all pins as outputs
-  Wire.beginTransmission(tca9554_address);
-  Wire.write(TCA9554_CONFIG_REG);
-  Wire.write(0x00); // All pins as outputs
-  uint8_t result1 = Wire.endTransmission();
-  if (result1 == 0) {
-    Serial.println("TCA9554 configuration successful");
-  } else {
-    Serial.print("TCA9554 configuration failed with error: ");
-    Serial.println(result1);
-  }
-  // Set all relays OFF
-  relayState = 0x00;
-  Wire.beginTransmission(tca9554_address);
-  Wire.write(TCA9554_OUTPUT_REG);
-  Wire.write(relayState); // All relays OFF
-  uint8_t result2 = Wire.endTransmission();
-  if (result2 == 0) {
-    Serial.println("TCA9554 relay initialization successful");
-  } else {
-    Serial.print("TCA9554 relay initialization failed with error: ");
-    Serial.println(result2);
+    // Configure TCA9554: all pins as outputs
+    Wire.beginTransmission(tca9554_address);
+    Wire.write(TCA9554_CONFIG_REG);
+    Wire.write(0x00); // All pins as outputs
+    uint8_t result1 = Wire.endTransmission();
+    if (result1 == 0) {
+      Serial.println("TCA9554 configuration successful");
+    } else {
+      Serial.print("TCA9554 configuration failed with error: ");
+      Serial.println(result1);
+    }
+    // Set all relays OFF
+    relayState = 0x00;
+    Wire.beginTransmission(tca9554_address);
+    Wire.write(TCA9554_OUTPUT_REG);
+    Wire.write(relayState); // All relays OFF
+    uint8_t result2 = Wire.endTransmission();
+    if (result2 == 0) {
+      Serial.println("TCA9554 relay initialization successful");
+    } else {
+      Serial.print("TCA9554 relay initialization failed with error: ");
+      Serial.println(result2);
+    }
   }
 
   // WiFi setup (try two networks)
@@ -472,23 +519,6 @@ void setup() {
   Serial.println("Web server started");
 }
 
-// --- Non-blocking drill and homing state machine ---
-enum DrillState {
-  DRILL_IDLE,
-  DRILL_START,
-  DRILL_Z_DOWN,
-  DRILL_Z_RETRACT,
-  DRILL_Z_HOME_START,
-  DRILL_Z_HOME_RUN,
-  DRILL_X_MOVE_START,
-  DRILL_X_MOVE_RUN,
-  DRILL_NEXT_ROW,
-  DRILL_FINISH_START,
-  DRILL_FINISH_X_MOVE,
-  DRILL_FINISH_X_HOME,
-  DRILL_DONE
-};
-DrillState drillState = DRILL_IDLE;
 int drillRowCounter = 0;
 unsigned long drillDelayStart = 0;
 const int drillDelayTime = 200; // ms
@@ -552,7 +582,10 @@ void loop() {
   server.handleClient();
 
   // Start drilling if button pressed or web start
-  if ((isStartButtonPressed() || webStartFlag) && drillState == DRILL_IDLE) {
+  bool startRequested = isStartButtonPressed() || webStartFlag;
+  if (startRequested && !tca9554Ok) {
+    webStartFlag = false; // Refuse: no relay expander, so the drills can't run
+  } else if (startRequested && drillState == DRILL_IDLE) {
     webStartFlag = false;
     drillRowCounter = 0;
     drillState = DRILL_START;
@@ -560,7 +593,9 @@ void loop() {
 
   switch (drillState) {
     case DRILL_IDLE:
-      machineStatus = "Idle";
+      machineStatus = tca9554Ok
+                        ? "Idle"
+                        : "FAULT: relay expander (TCA9554) not found - check I2C wiring";
       break;
 
     case DRILL_START:

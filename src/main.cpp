@@ -8,56 +8,32 @@
 #include <version.h>
 
 String machineStatus = "Idle";
-#define SDA_PIN 42
-#define SCL_PIN 41
-#define DRILL_RELAY_BIT 0
 
-// Pin Definitions
-#define z_axis_step 5
-#define z_axis_dir 6
-#define z_axis_home 7
+// Pin Definitions (classic ESP32 / denky32 - GPIO 6-11 are SPI flash, unusable)
+#define z_axis_step 32
+#define z_axis_dir 33
+#define z_axis_home 5
+#define drills 21
 // Secondary Z stepper (dual-Z gantry). Drives the same up/down drilling axis
 // as the primary, from its own driver, with its own upper limit switch so the
 // axis levels itself during homing.
-#define z2_axis_step 12
+// STEP is on GPIO27 rather than GPIO12 on purpose: GPIO12 is the MTDI strapping
+// pin and must read LOW at boot or the chip selects the wrong flash voltage and
+// won't start. GPIO27 is a plain GPIO with no boot-time role.
+#define z2_axis_step 27
 #define z2_axis_dir 13
 #define z2_axis_home 14
-#define x_axis_step 9
-#define x_axis_dir 10
-#define x_axis_home 11
+#define x_axis_step 25
+#define x_axis_dir 26
+#define x_axis_home 15
 #define start_button 4
 
-#include <Wire.h>
-#define TCA9554_ADDRESS 0x38
-#define TCA9554_INPUT_REG    0x00
-#define TCA9554_OUTPUT_REG   0x01
-#define TCA9554_POLARITY_REG 0x02
-#define TCA9554_CONFIG_REG   0x03
+// Set false if the drill relay board is the active-LOW opto-isolated type.
+// The original machine wiring is active-HIGH: HIGH energises the drills.
+const bool drillsActiveHigh = true;
 
-uint8_t tca9554_address = TCA9554_ADDRESS;
-
-void scanI2C() {
-  for (uint8_t i = 1; i < 127; i++) {
-    Wire.beginTransmission(i);
-    if (Wire.endTransmission() == 0) {
-      Serial.print("Found I2C device at 0x");
-      Serial.println(i, HEX);
-    }
-  }
-}
-
-uint8_t findTCA9554() {
-  for (uint8_t addr = 0x20; addr <= 0x3F; addr++) {
-    Wire.beginTransmission(addr);
-    if (Wire.endTransmission() == 0) {
-      Wire.beginTransmission(addr);
-      Wire.write(TCA9554_INPUT_REG);
-      if (Wire.endTransmission() == 0) {
-        return addr;
-      }
-    }
-  }
-  return 0;
+void setDrills(bool on) {
+  digitalWrite(drills, (on == drillsActiveHigh) ? HIGH : LOW);
 }
 
 // --- Non-blocking drill and homing state machine ---
@@ -80,29 +56,17 @@ enum DrillState {
 };
 DrillState drillState = DRILL_IDLE;
 
-// False if the TCA9554 relay expander was not found at boot. The machine still
-// brings up WiFi and the web UI so the fault is visible, but refuses to run a
-// cycle, because without the expander the drills would never switch on.
-bool tca9554Ok = false;
+// Latched fault. Set when homing overtravels; blocks any new cycle until the
+// operator acknowledges it via the Clear Fault button, so a broken limit switch
+// can't be restarted into by simply pressing start again.
+bool machineFault = false;
+String faultMessage = "";
 
-uint8_t relayState = 0xFF; // All relays off (active low)
-
-void setRelay(uint8_t relay, bool on) {
-  if (!tca9554Ok) return; // No expander: nothing to drive
-  if (on) relayState |= (1 << relay); // 1=on
-  else relayState &= ~(1 << relay);  // 0=off
-  Wire.beginTransmission(tca9554_address);
-  Wire.write(TCA9554_OUTPUT_REG);
-  Wire.write(relayState);
-  Wire.endTransmission();
+void raiseFault(const String &message) {
+  machineFault = true;
+  faultMessage = message;
+  Serial.println("FAULT: " + message);
 }
-
-#define x_axis_step 9
-#define x_axis_dir 10
-#define x_axis_home 11
-
-#define start_button 4
-
 
 AccelStepper zAxisStepper(AccelStepper::DRIVER, z_axis_step, z_axis_dir);
 AccelStepper zAxisStepper2(AccelStepper::DRIVER, z2_axis_step, z2_axis_dir);
@@ -141,6 +105,14 @@ bool zIsMoving() {
   return zAxisStepper.distanceToGo() != 0 || zAxisStepper2.distanceToGo() != 0;
 }
 
+// Halt in place. setCurrentPosition() zeroes the speed and clears the target,
+// unlike stop(), which only schedules a deceleration ramp.
+void haltAllMotion() {
+  zAxisStepper.setCurrentPosition(zAxisStepper.currentPosition());
+  zAxisStepper2.setCurrentPosition(zAxisStepper2.currentPosition());
+  xAxisStepper.setCurrentPosition(xAxisStepper.currentPosition());
+}
+
 const int waitTime = 100;
 String startButtonStatus = "<span style='color:#888;'>Not pressed</span>"; // Initial status of the start button
 
@@ -150,6 +122,19 @@ const int zAxisSpeedDown = 2000; // Speed of Z axis while drilling
 const int zAxisSpeedUp = 2000; // Speed of Z axis while moving up
 const int zAxisAccelerationDown = 5000; // Acceleration of Z axis while drilling
 const int zAxisAccelerationUp = 5000; // Acceleration of Z axis while moving up
+
+// Homing overtravel guard. Home is position 0, so a homing move should take
+// roughly abs(currentPosition()) steps to reach the switch. If a motor travels
+// that far plus this margin and its switch still hasn't closed, the switch is
+// broken, unplugged or misaligned - stop rather than grind into the end stop.
+const int zHomingOvertravelPercent = 10; // Extra travel allowed, in percent
+const long zHomingMinAllowance = 200;    // Floor, for homing that starts near 0
+
+// Until a motor has actually touched its switch once, position 0 means "wherever
+// the axis happened to be at power-on", not home - so the step budget above is
+// meaningless. The first homing of each motor gets this flat budget instead,
+// which still catches a dead switch, just less tightly.
+const long zHomingBootAllowance = 20000;
 
 // // X axis parameters
 const int xAxisSpeedDrilling = 2000; // Speed of X axis while drilling
@@ -187,7 +172,7 @@ String getHTML() {
   html.replace("%Z2AXIS_STEP%", String(z2_axis_step));
   html.replace("%Z2AXIS_DIR%", String(z2_axis_dir));
   html.replace("%Z2AXIS_HOME%", String(z2_axis_home));
-  html.replace("%DRILLS%", "TCA9554 Relay 0");
+  html.replace("%DRILLS%", String(drills));
   html.replace("%XAXIS_STEP%", String(x_axis_step));
   html.replace("%XAXIS_DIR%", String(x_axis_dir));
   html.replace("%XAXIS_HOME%", String(x_axis_home));
@@ -198,9 +183,9 @@ String getHTML() {
 // OTA update handler
 void handleOTA() {
   // The OTA download blocks loop() for the whole transfer and then reboots, so
-  // running it mid-cycle would freeze the axes mid-move, lose the Z origin, and
-  // leave the drill relay latched on through the restart (the TCA9554 output
-  // register survives an ESP32 reset). Only allow it from a standstill.
+  // running it mid-cycle would freeze both Z motors mid-move and lose the Z
+  // origin, and the drill relay would be left in whatever state the reset
+  // leaves GPIO21 in. Only allow it from a standstill.
   if (drillState != DRILL_IDLE) {
     Serial.println("OTA refused: drilling cycle in progress");
     server.send(409, "text/plain",
@@ -298,10 +283,9 @@ void handleUpdate() {
 }
 
 void handleStart() {
-  if (!tca9554Ok) {
-    Serial.println("Start refused: TCA9554 relay expander not found");
+  if (machineFault) {
     server.send(409, "text/plain",
-                "Relay expander (TCA9554) not found - check I2C wiring. Cycle not started.");
+                "Fault latched: " + faultMessage + " - clear the fault before starting.");
     return;
   }
   webStartFlag = true;
@@ -416,51 +400,14 @@ void setup() {
   pinMode(z2_axis_home, INPUT_PULLUP);
   pinMode(x_axis_home, INPUT_PULLUP);
 
+  // Drills off before the pin becomes an output, so a floating pin can't kick
+  // the relay on during boot.
+  setDrills(false);
+  pinMode(drills, OUTPUT);
+  setDrills(false);
+
   if (z2InvertDir) {
     zAxisStepper2.setPinsInverted(true, false, false);
-  }
-
-  Serial.println("Initializing I2C...");
-  Wire.begin(SDA_PIN, SCL_PIN);
-  delay(100);
-  Serial.println("Scanning I2C devices...");
-  scanI2C();
-  tca9554_address = findTCA9554();
-  if (tca9554_address == 0) {
-    // Don't bail out of setup() here: carrying on brings up WiFi and the web
-    // server so the fault is visible on the status page. tca9554Ok stays false,
-    // which blocks the cycle from both the web button and the physical one.
-    Serial.println("ERROR: TCA9554 not found at any expected address!");
-    Serial.println("Please check I2C connections and device address.");
-    Serial.println("Continuing without relay control - drilling is disabled.");
-  } else {
-    tca9554Ok = true;
-    Serial.print("TCA9554 found at address: 0x");
-    Serial.println(tca9554_address, HEX);
-
-    // Configure TCA9554: all pins as outputs
-    Wire.beginTransmission(tca9554_address);
-    Wire.write(TCA9554_CONFIG_REG);
-    Wire.write(0x00); // All pins as outputs
-    uint8_t result1 = Wire.endTransmission();
-    if (result1 == 0) {
-      Serial.println("TCA9554 configuration successful");
-    } else {
-      Serial.print("TCA9554 configuration failed with error: ");
-      Serial.println(result1);
-    }
-    // Set all relays OFF
-    relayState = 0x00;
-    Wire.beginTransmission(tca9554_address);
-    Wire.write(TCA9554_OUTPUT_REG);
-    Wire.write(relayState); // All relays OFF
-    uint8_t result2 = Wire.endTransmission();
-    if (result2 == 0) {
-      Serial.println("TCA9554 relay initialization successful");
-    } else {
-      Serial.print("TCA9554 relay initialization failed with error: ");
-      Serial.println(result2);
-    }
   }
 
   // WiFi setup (try two networks)
@@ -506,6 +453,15 @@ void setup() {
   server.on("/update", HTTP_POST, handleUpdate);
   server.on("/ota", HTTP_POST, handleOTA);
   server.on("/start", HTTP_POST, handleStart); // <-- Add this line
+  server.on("/clearfault", HTTP_POST, []() {
+    if (machineFault) {
+      Serial.println("Fault cleared by operator: " + faultMessage);
+      machineFault = false;
+      faultMessage = "";
+    }
+    server.sendHeader("Location", "/");
+    server.send(303);
+  });
   server.on("/status", []() {
     server.send(200, "text/plain", startButtonStatus);
   });
@@ -526,8 +482,31 @@ bool zHomingActive = false;
 bool z2HomingActive = false;
 bool xHomingActive = false;
 
+// Where each Z motor started its homing move, and how far it may travel from
+// there before we call the limit switch dead.
+long zHomeStartPos = 0;
+long z2HomeStartPos = 0;
+long zHomeAllowance = 0;
+long z2HomeAllowance = 0;
+
+// Set once a motor has homed against its switch, which is what makes position 0
+// mean "home" and the step budget below meaningful.
+bool zHomeReferenceValid = false;
+bool z2HomeReferenceValid = false;
+
+long zHomingAllowanceFor(long startPos, bool referenceValid) {
+  if (!referenceValid) return zHomingBootAllowance;
+  long expected = labs(startPos);
+  long allowance = expected + (expected * zHomingOvertravelPercent) / 100;
+  return allowance < zHomingMinAllowance ? zHomingMinAllowance : allowance;
+}
+
 void startZHoming() {
   zSetSpeedAccel(zAxisSpeedUp, zAxisAccelerationUp);
+  zHomeStartPos = zAxisStepper.currentPosition();
+  z2HomeStartPos = zAxisStepper2.currentPosition();
+  zHomeAllowance = zHomingAllowanceFor(zHomeStartPos, zHomeReferenceValid);
+  z2HomeAllowance = zHomingAllowanceFor(z2HomeStartPos, z2HomeReferenceValid);
   zMoveTo(-1000000); // Move up toward the upper limit switches
   zHomingActive = true;
   z2HomingActive = true;
@@ -538,22 +517,36 @@ void startZHoming() {
 // top first stops and waits for the other to catch up. That squares the axis.
 // Both are re-zeroed at their switch, so they are back in sync afterwards.
 void runZHoming() {
+  // The switch is checked before stepping, so a motor that starts homing with
+  // its switch already closed stops immediately instead of driving into it.
   if (zHomingActive) {
-    zAxisStepper.run();
     if (isZLimitTriggered()) {
-      zAxisStepper.stop();
       zAxisStepper.setCurrentPosition(0);
       zHomingActive = false;
+      zHomeReferenceValid = true;
       Serial.println("Z1 hit upper limit");
+    } else if (labs(zAxisStepper.currentPosition() - zHomeStartPos) > zHomeAllowance) {
+      zHomingActive = false;
+      raiseFault("Z1 homing overtravel - upper limit switch (GPIO" +
+                 String(z_axis_home) + ") never closed after " +
+                 String(zHomeAllowance) + " steps");
+    } else {
+      zAxisStepper.run();
     }
   }
   if (z2HomingActive) {
-    zAxisStepper2.run();
     if (isZ2LimitTriggered()) {
-      zAxisStepper2.stop();
       zAxisStepper2.setCurrentPosition(0);
       z2HomingActive = false;
+      z2HomeReferenceValid = true;
       Serial.println("Z2 hit upper limit");
+    } else if (labs(zAxisStepper2.currentPosition() - z2HomeStartPos) > z2HomeAllowance) {
+      z2HomingActive = false;
+      raiseFault("Z2 homing overtravel - upper limit switch (GPIO" +
+                 String(z2_axis_home) + ") never closed after " +
+                 String(z2HomeAllowance) + " steps");
+    } else {
+      zAxisStepper2.run();
     }
   }
 }
@@ -583,26 +576,35 @@ void loop() {
 
   // Start drilling if button pressed or web start
   bool startRequested = isStartButtonPressed() || webStartFlag;
-  if (startRequested && !tca9554Ok) {
-    webStartFlag = false; // Refuse: no relay expander, so the drills can't run
+  if (startRequested && machineFault) {
+    webStartFlag = false; // Refuse until the fault is acknowledged
   } else if (startRequested && drillState == DRILL_IDLE) {
     webStartFlag = false;
     drillRowCounter = 0;
     drillState = DRILL_START;
   }
 
+  // A fault raised mid-cycle drops everything: drills off, motion halted.
+  if (machineFault && drillState != DRILL_IDLE) {
+    setDrills(false);
+    haltAllMotion();
+    zHomingActive = false;
+    z2HomingActive = false;
+    xHomingActive = false;
+    drillRowCounter = 0;
+    drillState = DRILL_IDLE;
+  }
+
   switch (drillState) {
     case DRILL_IDLE:
-      machineStatus = tca9554Ok
-                        ? "Idle"
-                        : "FAULT: relay expander (TCA9554) not found - check I2C wiring";
+      machineStatus = machineFault ? ("FAULT: " + faultMessage) : "Idle";
       break;
 
     case DRILL_START:
       machineStatus = "Row " + String(drillRowCounter + 1) + "/12 - Drills On";
       Serial.println("Start");
-      setRelay(DRILL_RELAY_BIT, true);
-      Serial.println("Drills On (relay)");
+      setDrills(true);
+      Serial.println("Drills On");
       zSetSpeedAccel(zAxisSpeedDown, zAxisAccelerationDown);
       zMoveTo(zAxisMoveDownDistance);
       drillState = DRILL_Z_DOWN;
@@ -621,9 +623,9 @@ void loop() {
       machineStatus = "Row " + String(drillRowCounter + 1) + "/12 - Moving Up";
       zRun();
       if (!zIsMoving()) {
-        setRelay(DRILL_RELAY_BIT, false);
+        setDrills(false);
         machineStatus = "Row " + String(drillRowCounter + 1) + "/12 - Drills Off";
-        Serial.println("Drills Off (relay)");
+        Serial.println("Drills Off");
         drillDelayStart = millis();
         drillState = DRILL_Z_HOME_START;
       }

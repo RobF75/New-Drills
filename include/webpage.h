@@ -29,6 +29,9 @@ const char DRILL_CONTROL_HTML[] = R"rawliteral(
     <form action='/ota' method='POST' style='margin-top:20px;'>
       <input type='submit' value='Update Firmware'>
     </form>
+    <form action='/clearfault' method='POST' style='margin-top:20px;'>
+      <input type='submit' value='Clear Fault'>
+    </form>
     <div style='text-align:center; margin-bottom:12px;'>
       <span id="startbtn-status">%STARTBTN%</span>
     </div>

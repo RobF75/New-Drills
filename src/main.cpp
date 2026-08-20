@@ -16,6 +16,12 @@ String machineStatus = "Idle";
 #define z_axis_step 5
 #define z_axis_dir 6
 #define z_axis_home 7
+// Secondary Z stepper (dual-Z gantry). Drives the same up/down drilling axis
+// as the primary, from its own driver, with its own upper limit switch so the
+// axis levels itself during homing.
+#define z2_axis_step 12
+#define z2_axis_dir 13
+#define z2_axis_home 14
 #define x_axis_step 9
 #define x_axis_dir 10
 #define x_axis_home 11
@@ -73,7 +79,41 @@ void setRelay(uint8_t relay, bool on) {
 
 
 AccelStepper zAxisStepper(AccelStepper::DRIVER, z_axis_step, z_axis_dir);
+AccelStepper zAxisStepper2(AccelStepper::DRIVER, z2_axis_step, z2_axis_dir);
 AccelStepper xAxisStepper(AccelStepper::DRIVER, x_axis_step, x_axis_dir);
+
+// Set to true if the second Z motor is mounted mirrored and so turns the wrong
+// way. Flip this instead of swapping the motor coil wires. Applied in setup().
+const bool z2InvertDir = false;
+
+// --- Dual Z axis helpers ---
+// The two Z motors are mechanically locked to the same axis, so every normal
+// move is issued to both. Homing is the one exception: see runZHoming().
+void zSetSpeedAccel(float maxSpeed, float acceleration) {
+  zAxisStepper.setMaxSpeed(maxSpeed);
+  zAxisStepper.setAcceleration(acceleration);
+  zAxisStepper2.setMaxSpeed(maxSpeed);
+  zAxisStepper2.setAcceleration(acceleration);
+}
+
+void zMoveTo(long position) {
+  zAxisStepper.moveTo(position);
+  zAxisStepper2.moveTo(position);
+}
+
+void zMoveBy(long steps) {
+  zAxisStepper.move(steps);
+  zAxisStepper2.move(steps);
+}
+
+void zRun() {
+  zAxisStepper.run();
+  zAxisStepper2.run();
+}
+
+bool zIsMoving() {
+  return zAxisStepper.distanceToGo() != 0 || zAxisStepper2.distanceToGo() != 0;
+}
 
 const int waitTime = 100;
 String startButtonStatus = "<span style='color:#888;'>Not pressed</span>"; // Initial status of the start button
@@ -95,8 +135,8 @@ int xAxisMoveDistance = -2820; // How far the X axis moves while drilling
 // WiFi credentials (try two networks)
 const char* ssid1 = "2400Wireless";
 const char* password1 = "lindafleming";
-const char* ssid2 = "FactreeOfficeV2";
-const char* password2 = "Factree3782";
+const char* ssid2 = "FactreeOfficeV3";
+const char* password2 = "Graham3139";
 
 WebServer server(80);
 
@@ -118,6 +158,9 @@ String getHTML() {
   html.replace("%ZAXIS_STEP%", String(z_axis_step));
   html.replace("%ZAXIS_DIR%", String(z_axis_dir));
   html.replace("%ZAXIS_HOME%", String(z_axis_home));
+  html.replace("%Z2AXIS_STEP%", String(z2_axis_step));
+  html.replace("%Z2AXIS_DIR%", String(z2_axis_dir));
+  html.replace("%Z2AXIS_HOME%", String(z2_axis_home));
   html.replace("%DRILLS%", "TCA9554 Relay 0");
   html.replace("%XAXIS_STEP%", String(x_axis_step));
   html.replace("%XAXIS_DIR%", String(x_axis_dir));
@@ -279,6 +322,11 @@ bool isZLimitTriggered() {
   return digitalRead(z_axis_home) == LOW;
 }
 
+// Simple check for the secondary Z axis upper limit switch
+bool isZ2LimitTriggered() {
+  return digitalRead(z2_axis_home) == LOW;
+}
+
 // Simple check for X axis limit switch
 bool isXLimitTriggered() {
   return digitalRead(x_axis_home) == LOW;
@@ -321,6 +369,14 @@ void setup() {
   Serial.begin(115200);
   Serial.println("Starting up...");
   pinMode(start_button, INPUT_PULLUP);
+  // Limit switches are wired to GND, so LOW = triggered
+  pinMode(z_axis_home, INPUT_PULLUP);
+  pinMode(z2_axis_home, INPUT_PULLUP);
+  pinMode(x_axis_home, INPUT_PULLUP);
+
+  if (z2InvertDir) {
+    zAxisStepper2.setPinsInverted(true, false, false);
+  }
 
   Serial.println("Initializing I2C...");
   Wire.begin(SDA_PIN, SCL_PIN);
@@ -437,14 +493,20 @@ int drillRowCounter = 0;
 unsigned long drillDelayStart = 0;
 const int drillDelayTime = 200; // ms
 bool zHomingActive = false;
+bool z2HomingActive = false;
 bool xHomingActive = false;
 
 void startZHoming() {
-  zAxisStepper.setMaxSpeed(zAxisSpeedUp);
-  zAxisStepper.setAcceleration(zAxisAccelerationUp);
-  zAxisStepper.moveTo(-1000000); // Move down toward limit switch
+  zSetSpeedAccel(zAxisSpeedUp, zAxisAccelerationUp);
+  zMoveTo(-1000000); // Move up toward the upper limit switches
   zHomingActive = true;
+  z2HomingActive = true;
 }
+
+// This is where the two Z motors are deliberately allowed to move apart: each
+// one runs until its OWN upper switch triggers, so whichever side reaches the
+// top first stops and waits for the other to catch up. That squares the axis.
+// Both are re-zeroed at their switch, so they are back in sync afterwards.
 void runZHoming() {
   if (zHomingActive) {
     zAxisStepper.run();
@@ -452,8 +514,22 @@ void runZHoming() {
       zAxisStepper.stop();
       zAxisStepper.setCurrentPosition(0);
       zHomingActive = false;
+      Serial.println("Z1 hit upper limit");
     }
   }
+  if (z2HomingActive) {
+    zAxisStepper2.run();
+    if (isZ2LimitTriggered()) {
+      zAxisStepper2.stop();
+      zAxisStepper2.setCurrentPosition(0);
+      z2HomingActive = false;
+      Serial.println("Z2 hit upper limit");
+    }
+  }
+}
+
+bool zHomingComplete() {
+  return !zHomingActive && !z2HomingActive;
 }
 void startXHoming() {
   xAxisStepper.setMaxSpeed(xAxisSpeedHoming);
@@ -492,25 +568,24 @@ void loop() {
       Serial.println("Start");
       setRelay(DRILL_RELAY_BIT, true);
       Serial.println("Drills On (relay)");
-      zAxisStepper.setMaxSpeed(zAxisSpeedDown);
-      zAxisStepper.setAcceleration(zAxisAccelerationDown);
-      zAxisStepper.moveTo(zAxisMoveDownDistance);
+      zSetSpeedAccel(zAxisSpeedDown, zAxisAccelerationDown);
+      zMoveTo(zAxisMoveDownDistance);
       drillState = DRILL_Z_DOWN;
       break;
 
     case DRILL_Z_DOWN:
       machineStatus = "Row " + String(drillRowCounter + 1) + "/12 - Moving Down";
-      zAxisStepper.run();
-      if (zAxisStepper.distanceToGo() == 0) {
-        zAxisStepper.moveTo(zAxisStepper.currentPosition() - 4000); // retract
+      zRun();
+      if (!zIsMoving()) {
+        zMoveBy(-4000); // retract
         drillState = DRILL_Z_RETRACT;
       }
       break;
 
     case DRILL_Z_RETRACT:
       machineStatus = "Row " + String(drillRowCounter + 1) + "/12 - Moving Up";
-      zAxisStepper.run();
-      if (zAxisStepper.distanceToGo() == 0) {
+      zRun();
+      if (!zIsMoving()) {
         setRelay(DRILL_RELAY_BIT, false);
         machineStatus = "Row " + String(drillRowCounter + 1) + "/12 - Drills Off";
         Serial.println("Drills Off (relay)");
@@ -529,7 +604,7 @@ void loop() {
     case DRILL_Z_HOME_RUN:
       machineStatus = "Row " + String(drillRowCounter + 1) + "/12 - Homing Z";
       runZHoming();
-      if (!zHomingActive) {
+      if (zHomingComplete()) {
         drillState = DRILL_X_MOVE_START;
       }
       break;
@@ -565,7 +640,7 @@ void loop() {
     case DRILL_FINISH_X_MOVE:
       machineStatus = "Homing Z";
       runZHoming();
-      if (!zHomingActive) {
+      if (zHomingComplete()) {
         xAxisStepper.setMaxSpeed(xAxisSpeedHoming);
         xAxisStepper.setAcceleration(xAxisAccelerationHoming);
         xAxisStepper.moveTo(xAxisStepper.currentPosition() - 4000);

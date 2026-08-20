@@ -40,6 +40,9 @@ const char DRILL_CONTROL_HTML[] = R"rawliteral(
         <li>Z Axis Step Pin: %ZAXIS_STEP%</li>
         <li>Z Axis Dir Pin: %ZAXIS_DIR%</li>
         <li>Z Axis Home Pin: %ZAXIS_HOME%</li>
+        <li>Z2 Axis Step Pin: %Z2AXIS_STEP%</li>
+        <li>Z2 Axis Dir Pin: %Z2AXIS_DIR%</li>
+        <li>Z2 Axis Upper Limit Pin: %Z2AXIS_HOME%</li>
         <li>Drills Pin: %DRILLS%</li>
         <li>X Axis Step Pin: %XAXIS_STEP%</li>
         <li>X Axis Dir Pin: %XAXIS_DIR%</li>

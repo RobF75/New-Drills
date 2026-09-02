@@ -1,3 +1,4 @@
+
 #include <Arduino.h>
 #include <AccelStepper.h>
 #include <WiFi.h>
@@ -143,11 +144,9 @@ const int xAxisAccelerationDrilling = 2000; // Acceleration of X axis while dril
 const int xAxisAccelerationHoming = 2000; // Acceleration of X axis while moving
 int xAxisMoveDistance = -2820; // How far the X axis moves while drilling
 
-// WiFi credentials (try two networks)
-const char* ssid1 = "2400Wireless";
-const char* password1 = "lindafleming";
-const char* ssid2 = "FactreeOfficeV3";
-const char* password2 = "Graham3139";
+// WiFi credentials
+const char* ssid = "FactreeOfficeV3";
+const char* password = "Graham3139";
 
 WebServer server(80);
 
@@ -192,7 +191,7 @@ void handleOTA() {
                 "Cycle in progress - wait for the machine to return to Idle before updating.");
     return;
   }
-  String versionUrl = "https://raw.githubusercontent.com/RobF75/New-Drills/main/version.json";
+  String versionUrl = "http://hh.factree.com.au/firmware/98CellDrill/version.json";
   HTTPClient http;
   Serial.println("Checking for firmware update...");
   http.begin(versionUrl);
@@ -223,9 +222,6 @@ void handleOTA() {
     http.begin(firmwareUrl);
     int fwCode = http.GET();
     if (fwCode == 200) {
-  server.onNotFound([]() {
-    server.send(404, "text/plain", "Not found");
-  });
       int contentLength = http.getSize();
       bool canBegin = Update.begin(contentLength);
       if (canBegin) {
@@ -400,9 +396,9 @@ void setup() {
   pinMode(z2_axis_home, INPUT_PULLUP);
   pinMode(x_axis_home, INPUT_PULLUP);
 
-  // Drills off before the pin becomes an output, so a floating pin can't kick
-  // the relay on during boot.
-  setDrills(false);
+  // Set the pin's output level before enabling OUTPUT mode isn't possible via
+  // digitalWrite() (it requires the pin already be a GPIO output), so just
+  // switch it to OUTPUT and drive it off immediately.
   pinMode(drills, OUTPUT);
   setDrills(false);
 
@@ -410,37 +406,22 @@ void setup() {
     zAxisStepper2.setPinsInverted(true, false, false);
   }
 
-  // WiFi setup (try two networks)
+  // WiFi setup
   WiFi.mode(WIFI_STA);
-  Serial.print("Connecting to WiFi (Network 1): ");
-  WiFi.begin(ssid1, password1);
+  Serial.print("Connecting to WiFi: ");
+  WiFi.begin(ssid, password);
   unsigned long startAttemptTime = millis();
-  const unsigned long wifiTimeout = 8000; // 8 seconds for first network
+  const unsigned long wifiTimeout = 8000; // 8 seconds to connect
   while (WiFi.status() != WL_CONNECTED && millis() - startAttemptTime < wifiTimeout) {
     delay(500);
     Serial.print(".");
   }
+  Serial.println();
   if (WiFi.status() == WL_CONNECTED) {
-    Serial.println();
-    Serial.print("Connected to Network 1! IP address: ");
+    Serial.print("Connected! IP address: ");
     Serial.println(WiFi.localIP());
   } else {
-    Serial.println();
-    Serial.print("Network 1 failed, trying Network 2: ");
-    WiFi.begin(ssid2, password2);
-    startAttemptTime = millis();
-    while (WiFi.status() != WL_CONNECTED && millis() - startAttemptTime < wifiTimeout) {
-      delay(500);
-      Serial.print(".");
-    }
-    if (WiFi.status() == WL_CONNECTED) {
-      Serial.println();
-      Serial.print("Connected to Network 2! IP address: ");
-      Serial.println(WiFi.localIP());
-    } else {
-      Serial.println();
-      Serial.println("Failed to connect to both WiFi networks!");
-    }
+    Serial.println("Failed to connect to WiFi!");
   }
   delay(100);
   // Homing after WiFi connection

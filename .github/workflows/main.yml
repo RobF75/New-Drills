@@ -1,14 +1,10 @@
 name: Build and Publish ESP32 Firmware
 
+# Manual only: releases are built locally and published to hh.factree.com.au by
+# tools/copy_firmware.py. Running this on every push committed a version.json
+# pointing at GitHub, which conflicted with the local one.
 on:
-  push:
-    branches:
-      - main
-    paths:
-      - 'src/**'
-      - 'include/**'
-      - 'platformio.ini'
-      - 'VERSION'
+  workflow_dispatch:
 permissions:
   contents: write
   

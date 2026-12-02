@@ -3,9 +3,13 @@
 #include <AccelStepper.h>
 #include <WiFi.h>
 #include <WebServer.h>
+#include <DNSServer.h>
 #include <HTTPClient.h>
 #include <Update.h>
+#include <Preferences.h>
 #include <webpage.h>
+#include <debugpage.h>
+#include <motion_call.h>
 #include <version.h>
 
 String machineStatus = "Idle";
@@ -47,7 +51,6 @@ enum DrillState {
   DRILL_Z_RETRACT,
   DRILL_Z_HOME_START,
   DRILL_Z_HOME_RUN,
-  DRILL_X_MOVE_START,
   DRILL_X_MOVE_RUN,
   DRILL_NEXT_ROW,
   DRILL_FINISH_START,
@@ -73,9 +76,11 @@ AccelStepper zAxisStepper(AccelStepper::DRIVER, z_axis_step, z_axis_dir);
 AccelStepper zAxisStepper2(AccelStepper::DRIVER, z2_axis_step, z2_axis_dir);
 AccelStepper xAxisStepper(AccelStepper::DRIVER, x_axis_step, x_axis_dir);
 
-// Set to true if the second Z motor is mounted mirrored and so turns the wrong
-// way. Flip this instead of swapping the motor coil wires. Applied in setup().
-const bool z2InvertDir = false;
+// Direction of each Z motor. Negative steps (homing) must move UP toward the
+// limit switches. Flip these instead of swapping the motor coil wires. Applied
+// in setup().
+const bool z1InvertDir = true;
+const bool z2InvertDir = true;
 
 // --- Dual Z axis helpers ---
 // The two Z motors are mechanically locked to the same axis, so every normal
@@ -117,12 +122,32 @@ void haltAllMotion() {
 const int waitTime = 100;
 String startButtonStatus = "<span style='color:#888;'>Not pressed</span>"; // Initial status of the start button
 
+// Step rates. The web server used to share loop() and delayed it 1 ms per pass,
+// which capped every motor at about 1000 steps/s whatever was set here. It now
+// has its own core and these are the real speeds, so they are set to that old
+// effective rate. Previously Z 2000/2000, X 2000/4000: raise in small steps.
+
+// Speeds set on the main page. Homing onto the switches never goes faster than
+// the fixed speeds below, so it stops in the same place.
+const int speedMin = 250;
+const int speedMax = 2000;
+int zDownSpeed = 1000; // Drilling down
+int zUpSpeed = 1000;   // Retracting up
+int xSpeed = 1000;     // X moves
+
 // Z axis parameters
 int zAxisMoveDownDistance = 5000; // How far the Z axis moves down while drilling 
-const int zAxisSpeedDown = 2000; // Speed of Z axis while drilling
-const int zAxisSpeedUp = 2000; // Speed of Z axis while moving up
+const int zAxisSpeedUp = 1000; // Top speed of Z axis while homing
 const int zAxisAccelerationDown = 5000; // Acceleration of Z axis while drilling
 const int zAxisAccelerationUp = 5000; // Acceleration of Z axis while moving up
+
+// How far to pull the bits up before switching the drills off. Never above the
+// home position, however shallow the drilling distance is.
+const long zRetractDistance = 4000;
+
+// X may start its row move while Z is still homing once both Z motors are within
+// this many steps of home. The bits must be clear of the job at this height.
+const long zClearForXSteps = 1000;
 
 // Homing overtravel guard. Home is position 0, so a homing move should take
 // roughly abs(currentPosition()) steps to reach the switch. If a motor travels
@@ -138,15 +163,20 @@ const long zHomingMinAllowance = 200;    // Floor, for homing that starts near 0
 const long zHomingBootAllowance = 20000;
 
 // // X axis parameters
-const int xAxisSpeedDrilling = 2000; // Speed of X axis while drilling
-const int xAxisSpeedHoming = 4000; // Speed of X axis while moving
+const int xAxisSpeedHoming = 1000; // Top speed of X axis onto its home switch
 const int xAxisAccelerationDrilling = 2000; // Acceleration of X axis while drilling
 const int xAxisAccelerationHoming = 2000; // Acceleration of X axis while moving
 int xAxisMoveDistance = -2820; // How far the X axis moves while drilling
 
 // WiFi credentials
-const char* ssid = "FactreeOfficeV3";
+const char* ssid = "FactreeOfficev3"; // Case-sensitive: lowercase "v"
 const char* password = "Graham3139";
+
+// Fallback portal: if the WiFi above can't be joined at boot, the drill creates
+// its own open network (no password) and serves the page there.
+const char* portalSsid = "98CellDrill";
+DNSServer dnsServer;
+bool portalActive = false;
 
 WebServer server(80);
 
@@ -155,14 +185,104 @@ volatile bool webStartFlag = false;
 
 
 
+// --- Saved defaults ---
+// Kept in flash (NVS), so they survive power cycles and firmware updates. Once
+// saved they replace the values compiled in above. One record, so a power cut
+// while saving leaves either the old settings or the new ones, never a mixture.
+struct SavedSettings {
+  uint32_t version;
+  int32_t z;
+  int32_t x;
+  int32_t zDown;
+  int32_t zUp;
+  int32_t xSpeed;
+};
+struct SavedSettingsV1 { // Had one speed for everything
+  uint32_t version;
+  int32_t z;
+  int32_t x;
+  int32_t speed;
+};
+const uint32_t settingsVersion = 2; // Change if the struct changes
+SavedSettings savedSettings = {};
+bool haveSavedSettings = false;
+
+bool speedValid(int speed) { return speed >= speedMin && speed <= speedMax; }
+
+bool settingsValid(const SavedSettings &s) {
+  return s.version == settingsVersion && s.z > 0 && s.x != 0 &&
+         speedValid(s.zDown) && speedValid(s.zUp) && speedValid(s.xSpeed);
+}
+
+bool readSettings(SavedSettings &s) {
+  Preferences prefs;
+  if (!prefs.begin("drill", true)) return false; // Nothing saved yet
+  bool ok = false;
+  size_t size = prefs.getBytesLength("settings");
+  if (size == sizeof(s)) {
+    ok = prefs.getBytes("settings", &s, sizeof(s)) == sizeof(s);
+  } else if (size == sizeof(SavedSettingsV1)) {
+    SavedSettingsV1 old;
+    ok = prefs.getBytes("settings", &old, sizeof(old)) == sizeof(old) && old.version == 1;
+    s = {settingsVersion, old.z, old.x, old.speed, old.speed, old.speed};
+  }
+  prefs.end();
+  return ok && settingsValid(s);
+}
+
+// Reads back what was written, so true means it is really stored.
+bool writeSettings(const SavedSettings &s) {
+  Preferences prefs;
+  if (!prefs.begin("drill", false)) return false;
+  bool ok = prefs.putBytes("settings", &s, sizeof(s)) == sizeof(s);
+  prefs.end();
+  SavedSettings check = {};
+  return ok && readSettings(check) && memcmp(&check, &s, sizeof(s)) == 0;
+}
+
+String settingsText(const SavedSettings &s) {
+  return "Z=" + String(s.z) + " X=" + String(s.x) + " Z down speed=" + String(s.zDown) +
+         " Z up speed=" + String(s.zUp) + " X speed=" + String(s.xSpeed);
+}
+
+SavedSettings currentSettings() {
+  return {settingsVersion, zAxisMoveDownDistance, xAxisMoveDistance, zDownSpeed, zUpSpeed, xSpeed};
+}
+
+void applySettings(const SavedSettings &s) {
+  zAxisMoveDownDistance = s.z;
+  xAxisMoveDistance = s.x;
+  zDownSpeed = s.zDown;
+  zUpSpeed = s.zUp;
+  xSpeed = s.xSpeed;
+}
+
+// Called from setup(), before the web task starts.
+void loadSettings() {
+  haveSavedSettings = readSettings(savedSettings);
+  if (haveSavedSettings) {
+    applySettings(savedSettings);
+  } else {
+    savedSettings = currentSettings();
+  }
+  Serial.println(String(haveSavedSettings ? "Saved settings loaded: " : "No saved settings, using built-in: ") +
+                 settingsText(currentSettings()));
+}
+
 // HTML page from include/webpage.h and style.h
 String getHTML() {
   String html(DRILL_CONTROL_HTML);
+  html.replace("%ZDOWN%", String(zDownSpeed));
+  html.replace("%ZUP%", String(zUpSpeed));
+  html.replace("%XSPEED%", String(xSpeed));
+  html.replace("%DEFAULTS%", settingsText(savedSettings));
   html.replace("%ZAXIS%", String(zAxisMoveDownDistance));
   html.replace("%XAXIS%", String(xAxisMoveDistance));
   html.replace("%STYLE%", String(DRILL_CONTROL_STYLE));
   html.replace("%VERSION%", String(CURRENT_FIRMWARE_VERSION));
-  html.replace("%STARTBTN%", startButtonStatus);
+  String startBtn;
+  motionCall([&]() { startBtn = startButtonStatus; });
+  html.replace("%STARTBTN%", startBtn);
   
   // Replace pin placeholders
   html.replace("%ZAXIS_STEP%", String(z_axis_step));
@@ -179,18 +299,12 @@ String getHTML() {
   
   return html;
 }
-// OTA update handler
-void handleOTA() {
-  // The OTA download blocks loop() for the whole transfer and then reboots, so
-  // running it mid-cycle would freeze both Z motors mid-move and lose the Z
-  // origin, and the drill relay would be left in whatever state the reset
-  // leaves GPIO21 in. Only allow it from a standstill.
-  if (drillState != DRILL_IDLE) {
-    Serial.println("OTA refused: drilling cycle in progress");
-    server.send(409, "text/plain",
-                "Cycle in progress - wait for the machine to return to Idle before updating.");
-    return;
-  }
+// Set while an update downloads. loop() keeps running meanwhile, so this stops a
+// cycle or jog starting that the reboot would cut off.
+bool otaActive = false;
+bool jogIsActive(); // Defined in jog.h
+
+void runOTA() {
   String versionUrl = "http://hh.factree.com.au/firmware/98CellDrill/version.json";
   HTTPClient http;
   Serial.println("Checking for firmware update...");
@@ -263,28 +377,129 @@ void handleOTA() {
   }
 }
 
+// OTA update handler
+void handleOTA() {
+  // The update ends in a reboot, which would lose the Z origin and leave the
+  // drill relay to chance. Only allow it from a standstill.
+  bool allowed = false;
+  motionCall([&]() {
+    allowed = drillState == DRILL_IDLE && !webStartFlag && !jogIsActive();
+    if (allowed) otaActive = true;
+  });
+  if (!allowed) {
+    Serial.println("OTA refused: machine is busy");
+    server.send(409, "text/plain",
+                "Cycle in progress - wait for the machine to return to Idle before updating.");
+    return;
+  }
+  runOTA(); // Reboots if it succeeds
+  motionCall([&]() { otaActive = false; });
+}
+
+// Logs every web request, its form values and the response code.
+bool logWebRequest(WebServer &srv, Middleware::Callback next) {
+  String line = "[WEB] " + srv.client().remoteIP().toString() + " " +
+                http_method_str(srv.method()) + " " + srv.uri().substring(0, 80);
+  for (int i = 0; i < srv.args(); i++) {
+    if (srv.argName(i) == "plain") continue; // Raw copy of the request body
+    line += " " + srv.argName(i).substring(0, 32) + "=" + srv.arg(i).substring(0, 32);
+  }
+  Serial.println(line); // Before the handler: a successful OTA never returns
+  unsigned long startedAt = millis();
+  bool handled = next();
+  Serial.println("[WEB]   -> " + String(srv.responseCode()) + " (" +
+                 String(millis() - startedAt) + " ms)");
+  return handled;
+}
+
 void handleRoot() {
   server.send(200, "text/html", getHTML());
 }
 
 void handleUpdate() {
-  if (server.hasArg("z")) {
-    zAxisMoveDownDistance = server.arg("z").toInt();
+  bool hasZ = server.hasArg("z"), hasX = server.hasArg("x");
+  int z = server.arg("z").toInt(), x = server.arg("x").toInt();
+  if (hasZ && z <= 0) { // Also catches a blank box; negative would drive Z up
+    Serial.println("[WEB] Update refused: Z must be above 0");
+    server.send(400, "text/plain", "Not saved: Z must be above 0");
+    return;
   }
-  if (server.hasArg("x")) {
-    xAxisMoveDistance = server.arg("x").toInt();
+  if (hasX && x == 0) { // Also catches a blank box; would drill every row in one place
+    Serial.println("[WEB] Update refused: X must not be 0");
+    server.send(400, "text/plain", "Not saved: X must not be 0");
+    return;
+  }
+  for (const char *name : {"zdown", "zup", "xspeed"}) {
+    if (server.hasArg(name) && !speedValid(server.arg(name).toInt())) {
+      server.send(400, "text/plain", "Not saved: speed must be " + String(speedMin) +
+                  " to " + String(speedMax));
+      return;
+    }
+  }
+  bool hasZDown = server.hasArg("zdown"), hasZUp = server.hasArg("zup"), hasXSpeed = server.hasArg("xspeed");
+  int newZDown = server.arg("zdown").toInt(), newZUp = server.arg("zup").toInt();
+  int newXSpeed = server.arg("xspeed").toInt();
+  SavedSettings s = {};
+  bool wantSave = server.hasArg("save");
+  bool busy = false;
+  motionCall([&]() {
+    // A flash write pauses both cores, so never save while something moves
+    busy = wantSave && (drillState != DRILL_IDLE || webStartFlag || jogIsActive());
+    if (busy) return;
+    s = currentSettings();
+    if (hasZ) s.z = z;
+    if (hasX) s.x = x;
+    if (hasZDown) s.zDown = newZDown;
+    if (hasZUp) s.zUp = newZUp;
+    if (hasXSpeed) s.xSpeed = newXSpeed;
+    applySettings(s); // Used from the next move
+  });
+  if (busy) {
+    Serial.println("[WEB] Save refused: machine is busy");
+    server.send(409, "text/plain", "Not saved: wait until the machine is Idle");
+    return;
+  }
+  String values = settingsText(s);
+  Serial.println("[WEB] Values now " + values);
+  if (wantSave) {
+    if (!settingsValid(s) || !writeSettings(s)) {
+      Serial.println("[WEB] SAVE FAILED: " + values);
+      server.send(500, "text/plain", "In use now, but NOT saved as defaults - flash write failed");
+      return;
+    }
+    savedSettings = s;
+    haveSavedSettings = true;
+    Serial.println("[WEB] Saved as defaults: " + values);
+    server.send(200, "text/plain", values);
+    return;
+  }
+  if (server.hasArg("ajax")) { // Sent by the page's script: no reload needed
+    server.send(200, "text/plain", "In use (until power off): " + values);
+    return;
   }
   server.sendHeader("Location", "/");
   server.send(303);
 }
 
+String startBlockedReason(); // Defined in jog.h
+
 void handleStart() {
-  if (machineFault) {
-    server.send(409, "text/plain",
-                "Fault latched: " + faultMessage + " - clear the fault before starting.");
+  String refused, status;
+  motionCall([&]() {
+    status = machineStatus;
+    if (machineFault) {
+      refused = "Fault latched: " + faultMessage + " - clear the fault before starting.";
+    } else {
+      refused = startBlockedReason();
+    }
+    if (refused.length() == 0) webStartFlag = true;
+  });
+  if (refused.length()) {
+    Serial.println("[WEB] Start refused: " + refused);
+    server.send(409, "text/plain", refused);
     return;
   }
-  webStartFlag = true;
+  Serial.println("[WEB] Start requested, machine status: " + status);
   server.sendHeader("Location", "/");
   server.send(303);
 }
@@ -387,7 +602,23 @@ bool isXLimitTriggered() {
 // }
 
 
+void sendDebugStatus(int code, const String &message); // Defined in jog.h
+void handleDebugPage();
+void handleJog();
+void handleJogStop();
+
+// Core 0: web pages and the portal's DNS. The delay lets core 0's idle task run,
+// or the task watchdog would reset the chip.
+void webTask(void *) {
+  for (;;) {
+    if (portalActive) dnsServer.processNextRequest();
+    server.handleClient();
+    vTaskDelay(1);
+  }
+}
+
 void setup() {
+  Serial.setTxBufferSize(4096); // Buffer web logging so it does not stall the steppers
   Serial.begin(115200);
   Serial.println("Starting up...");
   pinMode(start_button, INPUT_PULLUP);
@@ -402,9 +633,10 @@ void setup() {
   pinMode(drills, OUTPUT);
   setDrills(false);
 
-  if (z2InvertDir) {
-    zAxisStepper2.setPinsInverted(true, false, false);
-  }
+  zAxisStepper.setPinsInverted(z1InvertDir, false, false);
+  zAxisStepper2.setPinsInverted(z2InvertDir, false, false);
+
+  loadSettings();
 
   // WiFi setup
   WiFi.mode(WIFI_STA);
@@ -421,7 +653,18 @@ void setup() {
     Serial.print("Connected! IP address: ");
     Serial.println(WiFi.localIP());
   } else {
-    Serial.println("Failed to connect to WiFi!");
+    Serial.println("Failed to connect to WiFi! Starting portal...");
+    WiFi.disconnect();
+    WiFi.mode(WIFI_AP); // Not AP+STA: station retries would hop channels and drop the phone
+    portalActive = WiFi.softAP(portalSsid);
+    if (portalActive) {
+      // Answer every DNS lookup with our address so phones pop the page up
+      dnsServer.start(53, "*", WiFi.softAPIP());
+      Serial.print("Portal network: ");
+      Serial.println(portalSsid);
+    } else {
+      Serial.println("Failed to start portal!");
+    }
   }
   delay(100);
   // Homing after WiFi connection
@@ -430,30 +673,60 @@ void setup() {
   // x_axis_homing(); // Call the homing function to return to home position
 
   // Web server routes
+  server.addMiddleware(logWebRequest);
   server.on("/", handleRoot);
   server.on("/update", HTTP_POST, handleUpdate);
   server.on("/ota", HTTP_POST, handleOTA);
+  server.on("/debug", handleDebugPage);
+  server.on("/debugstatus", []() { sendDebugStatus(200, ""); });
+  server.on("/jog", HTTP_POST, handleJog);
+  server.on("/jogstop", HTTP_POST, handleJogStop);
   server.on("/start", HTTP_POST, handleStart); // <-- Add this line
   server.on("/clearfault", HTTP_POST, []() {
-    if (machineFault) {
-      Serial.println("Fault cleared by operator: " + faultMessage);
-      machineFault = false;
-      faultMessage = "";
-    }
+    String cleared;
+    motionCall([&]() {
+      if (machineFault) {
+        cleared = faultMessage;
+        machineFault = false;
+        faultMessage = "";
+      }
+    });
+    if (cleared.length()) Serial.println("Fault cleared by operator: " + cleared);
     server.sendHeader("Location", "/");
     server.send(303);
   });
   server.on("/status", []() {
-    server.send(200, "text/plain", startButtonStatus);
+    String status;
+    motionCall([&]() { status = startButtonStatus; });
+    server.send(200, "text/plain", status);
   });
   server.on("/machinestatus", []() {
-    server.send(200, "text/plain", machineStatus);
+    String status;
+    motionCall([&]() { status = machineStatus; });
+    server.send(200, "text/plain", status);
   });
   server.onNotFound([]() {
+    if (portalActive) {
+      // Send phone connectivity checks to the drill page
+      server.sendHeader("Location", "http://" + WiFi.softAPIP().toString() + "/");
+      server.send(302);
+      return;
+    }
     server.send(404, "text/plain", "Not found");
   });
   server.begin();
-  Serial.println("Web server started");
+  if (portalActive) {
+    Serial.println("Web server started: http://" + WiFi.softAPIP().toString());
+  } else if (WiFi.status() == WL_CONNECTED) {
+    Serial.println("Web server started: http://" + WiFi.localIP().toString());
+  } else {
+    Serial.println("Web server started, but no network - page not reachable");
+  }
+  motionCallBegin();
+  // Stack sized for the OTA download, which runs in this task
+  if (xTaskCreatePinnedToCore(webTask, "web", 12288, nullptr, 1, nullptr, 0) != pdPASS) {
+    Serial.println("Failed to start web task - page not reachable");
+  }
 }
 
 int drillRowCounter = 0;
@@ -483,7 +756,7 @@ long zHomingAllowanceFor(long startPos, bool referenceValid) {
 }
 
 void startZHoming() {
-  zSetSpeedAccel(zAxisSpeedUp, zAxisAccelerationUp);
+  zSetSpeedAccel(min(zUpSpeed, zAxisSpeedUp), zAxisAccelerationUp);
   zHomeStartPos = zAxisStepper.currentPosition();
   z2HomeStartPos = zAxisStepper2.currentPosition();
   zHomeAllowance = zHomingAllowanceFor(zHomeStartPos, zHomeReferenceValid);
@@ -535,25 +808,64 @@ void runZHoming() {
 bool zHomingComplete() {
   return !zHomingActive && !z2HomingActive;
 }
-void startXHoming() {
-  xAxisStepper.setMaxSpeed(xAxisSpeedHoming);
-  xAxisStepper.setAcceleration(xAxisAccelerationHoming);
+// Fast to just short of home, then slowly onto the switch.
+const long xHomingSlowZone = 1500;
+bool xHomingFast = false;
+
+void startXHomingSlow() {
+  xHomingFast = false;
+  xAxisStepper.setMaxSpeed(min(xSpeed, xAxisSpeedHoming));
   xAxisStepper.moveTo(100000); // Move left toward limit switch
+}
+
+void startXHoming() {
+  xAxisStepper.setAcceleration(xAxisAccelerationHoming);
+  if (xAxisStepper.currentPosition() < -xHomingSlowZone) {
+    xHomingFast = true;
+    xAxisStepper.setMaxSpeed(xSpeed);
+    xAxisStepper.moveTo(-xHomingSlowZone);
+  } else {
+    startXHomingSlow();
+  }
   xHomingActive = true;
 }
+
 void runXHoming() {
   if (xHomingActive) {
-    xAxisStepper.run();
     if (isXLimitTriggered()) {
-      xAxisStepper.stop();
-      xAxisStepper.setCurrentPosition(0);
+      xAxisStepper.setCurrentPosition(0); // Also stops it
+      xHomingFast = false;
       xHomingActive = false;
+      return;
     }
+    xAxisStepper.run();
+    if (xHomingFast && xAxisStepper.distanceToGo() == 0) startXHomingSlow();
   }
 }
 
+bool xRowMoveStarted = false;
+
+void startXRowMove() {
+  xAxisStepper.setMaxSpeed(xSpeed);
+  xAxisStepper.setAcceleration(xAxisAccelerationDrilling);
+  xAxisStepper.moveTo((drillRowCounter + 1) * xAxisMoveDistance);
+  xRowMoveStarted = true;
+}
+
+// Row 1 always waits for Z to finish: until Z has homed in this cycle its
+// position can't be trusted to say how high the bits are.
+bool zClearForX() {
+  return drillRowCounter > 0 &&
+         zAxisStepper.currentPosition() <= zClearForXSteps &&
+         zAxisStepper2.currentPosition() <= zClearForXSteps;
+}
+
+#include <jog.h>
+
 void loop() {
-  server.handleClient();
+  runMotionCalls(); // Requests from the web task
+  updateSwitchMonitors();
+  runJog();
 
   // Start drilling if button pressed or web start
   bool startRequested = isStartButtonPressed() || webStartFlag;
@@ -561,8 +873,13 @@ void loop() {
     webStartFlag = false; // Refuse until the fault is acknowledged
   } else if (startRequested && drillState == DRILL_IDLE) {
     webStartFlag = false;
-    drillRowCounter = 0;
-    drillState = DRILL_START;
+    String blocked = startBlockedReason();
+    if (blocked.length()) {
+      Serial.println("Start refused: " + blocked);
+    } else {
+      drillRowCounter = 0;
+      drillState = DRILL_START;
+    }
   }
 
   // A fault raised mid-cycle drops everything: drills off, motion halted.
@@ -586,7 +903,7 @@ void loop() {
       Serial.println("Start");
       setDrills(true);
       Serial.println("Drills On");
-      zSetSpeedAccel(zAxisSpeedDown, zAxisAccelerationDown);
+      zSetSpeedAccel(zDownSpeed, zAxisAccelerationDown);
       zMoveTo(zAxisMoveDownDistance);
       drillState = DRILL_Z_DOWN;
       break;
@@ -595,13 +912,20 @@ void loop() {
       machineStatus = "Row " + String(drillRowCounter + 1) + "/12 - Moving Down";
       zRun();
       if (!zIsMoving()) {
-        zMoveBy(-4000); // retract
+        zSetSpeedAccel(zUpSpeed, zAxisAccelerationUp);
+        zMoveTo(max(0L, (long)zAxisMoveDownDistance - zRetractDistance));
         drillState = DRILL_Z_RETRACT;
       }
       break;
 
     case DRILL_Z_RETRACT:
       machineStatus = "Row " + String(drillRowCounter + 1) + "/12 - Moving Up";
+      // Position 0 is only a guess until Z has been homed, so the switches
+      // decide. Homing comes next and brings the other side up to its switch.
+      if (zIsMoving() && (isZLimitTriggered() || isZ2LimitTriggered())) {
+        haltAllMotion();
+        Serial.println("Z limit switch reached while retracting");
+      }
       zRun();
       if (!zIsMoving()) {
         setDrills(false);
@@ -615,24 +939,19 @@ void loop() {
     case DRILL_Z_HOME_START:
       machineStatus = "Row " + String(drillRowCounter + 1) + "/12 - Homing Z";
       if (millis() - drillDelayStart < drillDelayTime) break; // wait
+      xRowMoveStarted = false;
       startZHoming();
       drillState = DRILL_Z_HOME_RUN;
       break;
 
     case DRILL_Z_HOME_RUN:
-      machineStatus = "Row " + String(drillRowCounter + 1) + "/12 - Homing Z";
+      machineStatus = "Row " + String(drillRowCounter + 1) +
+                      (xRowMoveStarted ? "/12 - Homing Z + Moving X" : "/12 - Homing Z");
       runZHoming();
-      if (zHomingComplete()) {
-        drillState = DRILL_X_MOVE_START;
-      }
-      break;
-
-    case DRILL_X_MOVE_START:
-      machineStatus = "Row " + String(drillRowCounter + 1) + "/12 - Moving X";
-      xAxisStepper.setMaxSpeed(xAxisSpeedDrilling);
-      xAxisStepper.setAcceleration(xAxisAccelerationDrilling);
-      xAxisStepper.moveTo((drillRowCounter + 1) * xAxisMoveDistance);
-      drillState = DRILL_X_MOVE_RUN;
+      if (machineFault) break; // Everything is halted at the top of loop()
+      if (!xRowMoveStarted && (zHomingComplete() || zClearForX())) startXRowMove();
+      if (xRowMoveStarted) xAxisStepper.run();
+      if (zHomingComplete()) drillState = DRILL_X_MOVE_RUN; // Finish the X move
       break;
 
     case DRILL_X_MOVE_RUN:
@@ -659,7 +978,7 @@ void loop() {
       machineStatus = "Homing Z";
       runZHoming();
       if (zHomingComplete()) {
-        xAxisStepper.setMaxSpeed(xAxisSpeedHoming);
+        xAxisStepper.setMaxSpeed(xSpeed);
         xAxisStepper.setAcceleration(xAxisAccelerationHoming);
         xAxisStepper.moveTo(xAxisStepper.currentPosition() - 4000);
         drillState = DRILL_FINISH_X_HOME;

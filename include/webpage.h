@@ -47,7 +47,28 @@ const char DRILL_CONTROL_HTML[] = R"rawliteral(
     <div style='text-align:center; margin-bottom:12px;'>
       <b>Machine Status:</b> <span id="machine-status">Idle</span>
     </div>
+    <div id='factree' style='margin:16px 0; padding:12px; border:1px solid #ccc; border-radius:6px;'>
+      <b>Factree</b>
+      <div id='ft-warn' style='color:#b00; font-weight:bold;'></div>
+      <div id='ft-run'>Checking...</div>
+      <div>Trays waiting to send: <b id='ft-queued'>-</b> <span id='ft-dropped' style='color:#b00;'></span></div>
+      <div>Last sync: <span id='ft-sync'>-</span></div>
+      <div id='ft-error' style='color:#b00;'></div>
+    </div>
     <p><a href='/debug'>Debug: switches and jog</a></p>
+    <details style='margin:16px 0;'>
+      <summary>WiFi and Factree settings</summary>
+      <form action='/settings' method='POST'>
+        WiFi network: <input type='text' name='ssid' value='%FT_SSID%' maxlength='32'><br>
+        WiFi password (%FT_WIFIPASS%): <input type='password' name='wifipass' maxlength='64' placeholder='blank = keep' autocomplete='new-password'><br>
+        Factree server: <input type='text' name='base' value='%FT_BASE%' maxlength='200'><br>
+        Device id: <input type='text' name='device' value='%FT_DEVICE%' maxlength='64'><br>
+        Machine key (%FT_KEYSET%): <input type='password' name='key' maxlength='200' placeholder='blank = keep' autocomplete='new-password'><br>
+        <small>The device id and machine key are shown in the Factree app when the machine is registered.
+          Changing the WiFi restarts the drill (only when Idle).</small><br>
+        <input type='submit' value='Save settings'>
+      </form>
+    </details>
     <div>Pins Status:
       <ul>
         <li>Z Axis Step Pin: %ZAXIS_STEP%</li>
@@ -61,6 +82,7 @@ const char DRILL_CONTROL_HTML[] = R"rawliteral(
         <li>X Axis Dir Pin: %XAXIS_DIR%</li>
         <li>X Axis Home Pin: %XAXIS_HOME%</li>
         <li>Start Button Pin: %START_BUTTON%</li>
+        <li>E-Stop Pin (NC to GND): %ESTOP%</li>
       </ul>
     </div>
     <script>
@@ -93,9 +115,53 @@ const char DRILL_CONTROL_HTML[] = R"rawliteral(
         document.getElementById('machine-status').textContent = 'No reply from drill - retrying';
       }
     }
+    // Factree run and sync state. Values come from the server, so they are
+    // only ever set as text, never as HTML.
+    function show(id, text) { document.getElementById(id).textContent = text; }
+    function renderRun(r) {
+      const s = r.state;
+      const lines = [];
+      let warn = '';
+      if (!r.registered) {
+        warn = 'Not registered with Factree: enter the device id and machine key in the settings below.';
+      } else if (!s) {
+        lines.push('Run: not known yet');
+      } else if (!s.armed) {
+        warn = 'No run set in Factree: trays are kept as unassigned';
+        lines.push('Machine: ' + s.machine);
+      } else {
+        if (s.material_short) warn = 'Seed has run out on record';
+        lines.push('Machine: ' + s.machine);
+        lines.push('Making: ' + (s.making || '-'));
+        lines.push('Place: ' + (s.place || '-'));
+        if (s.tray) lines.push('Tray: ' + s.tray + (s.cells_per_tray ? ' (' + s.cells_per_tray + ' cells' +
+          (s.per_cell && s.per_cell != 1 ? ', ' + s.per_cell + ' per cell' : '') + ')' : ''));
+        lines.push('Material: ' + (s.material || 'none set') +
+          (s.material_left != null ? ', left: ' + s.material_left : ''));
+        lines.push('Trays: ' + (s.trays != null ? s.trays : 0) + ', plants: ' + (s.plants != null ? s.plants : 0));
+        if (s.people && s.people.length) lines.push('People: ' + s.people.join(', '));
+      }
+      const run = document.getElementById('ft-run');
+      run.replaceChildren(...lines.map(t => { const d = document.createElement('div'); d.textContent = t; return d; }));
+      show('ft-warn', warn);
+      show('ft-queued', String(r.queued));
+      show('ft-dropped', r.dropped ? '(' + r.dropped + ' oldest dropped: queue was full)' : '');
+      show('ft-sync', r.last_ok_s_ago == null ? 'never'
+        : r.last_ok_s_ago + ' s ago' + (r.last_ok_at ? ' (' + r.last_ok_at.replace('T', ' ').replace('Z', ' UTC') + ')' : ''));
+      show('ft-error', r.error || '');
+    }
+    async function updateRun() {
+      try {
+        renderRun(JSON.parse(await request('/run')));
+      } catch (err) {
+        show('ft-error', 'No reply from drill - retrying');
+      }
+    }
+    let pollCount = 0;
     async function updateStatus() {
       await poll('/status', 'startbtn-status');
       await poll('/machinestatus', 'machine-status');
+      if (pollCount++ % 3 === 0) await updateRun(); // Every ~3 s
       setTimeout(updateStatus, 1000);
     }
     document.getElementById('update-form').addEventListener('submit', async e => {
@@ -162,14 +228,17 @@ const char DRILL_CONTROL_HTML[] = R"rawliteral(
     });
     document.querySelectorAll('form').forEach(form => {
       form.addEventListener('submit', () => {
-        log('SUBMIT ' + form.getAttribute('action'), Object.fromEntries(new FormData(form)));
+        const fields = Object.fromEntries(new FormData(form));
+        ['wifipass', 'key'].forEach(k => { if (k in fields) fields[k] = fields[k] ? '***' : ''; });
+        log('SUBMIT ' + form.getAttribute('action'), fields);
       });
     });
     document.querySelectorAll('input').forEach(input => {
       if (input.type === 'submit') {
         input.addEventListener('click', () => log('CLICK ' + input.value));
       } else {
-        input.addEventListener('change', () => log('CHANGE ' + input.name + ' = ' + input.value));
+        input.addEventListener('change', () => log('CHANGE ' + input.name + ' = ' +
+          (input.type === 'password' ? '***' : input.value)));
       }
     });
     window.addEventListener('error', e => log('ERROR', e.message));

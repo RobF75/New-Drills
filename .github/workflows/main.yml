@@ -1,6 +1,6 @@
 name: Build and Publish ESP32 Firmware
 
-# Manual only: releases are built locally and published to hh.factree.com.au by
+# Manual only: releases are built locally and published to tech.factree.com.au (HHjsFrontEnd/public/firmware) by
 # tools/copy_firmware.py. Running this on every push committed a version.json
 # pointing at GitHub, which conflicted with the local one.
 on:

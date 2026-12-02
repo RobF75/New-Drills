@@ -82,7 +82,9 @@ long jogPosition() {
 
 void runJog() {
   if (!jogActive) return;
-  if (drillState != DRILL_IDLE) {
+  if (machineFault) { // E-stop or any other latched fault
+    stopJog("Fault: " + faultMessage);
+  } else if (drillState != DRILL_IDLE) {
     stopJog("Cycle running");
   } else if (millis() - jogLastRefresh > jogDeadmanMs) {
     stopJog("Lost contact with the page - press again");
@@ -104,6 +106,7 @@ bool jogIsActive() { return jogActive; }
 // Empty if a cycle may start. Re-zeroes a jogged axis sitting on its switch.
 String startBlockedReason() {
   if (otaActive) return "Firmware update in progress.";
+  if (settingsBusy) return "Saving settings - try again in a moment.";
   if (jogActive) return "Jogging - release the jog button first.";
   if (drillState != DRILL_IDLE) return "";
   if (zJogged) {
@@ -174,8 +177,16 @@ int requestJog(const String &axis, int dir, int speed, const String &id,
     message = jogMessage;
     return 409;
   }
+  if (machineFault) {
+    message = "Fault latched: " + faultMessage + " - clear the fault before jogging";
+    return 409;
+  }
   if (otaActive) {
     message = "Firmware update in progress - jogging disabled";
+    return 409;
+  }
+  if (settingsBusy) {
+    message = "Saving settings - try again in a moment";
     return 409;
   }
   if (drillState != DRILL_IDLE || webStartFlag) {

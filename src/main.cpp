@@ -11,6 +11,7 @@
 #include <debugpage.h>
 #include <motion_call.h>
 #include <version.h>
+#include "soc/gpio_struct.h" // GPIO.out_w1tc / out_w1ts, for the E-stop ISR
 
 String machineStatus = "Idle";
 
@@ -27,11 +28,15 @@ String machineStatus = "Idle";
 // won't start. GPIO27 is a plain GPIO with no boot-time role.
 #define z2_axis_step 27
 #define z2_axis_dir 13
-#define z2_axis_home 14
+#define z2_axis_home 18
 #define x_axis_step 25
 #define x_axis_dir 26
 #define x_axis_home 15
 #define start_button 4
+// Emergency stop: normally-closed contact between GPIO19 and GND, internal
+// pull-up on. Healthy = LOW. Pressing the button OR a broken/unplugged wire
+// lets the pin float HIGH, so a wiring failure stops the machine too.
+#define estop_pin 19
 
 // Set false if the drill relay board is the active-LOW opto-isolated type.
 // The original machine wiring is active-HIGH: HIGH energises the drills.
@@ -70,6 +75,27 @@ void raiseFault(const String &message) {
   machineFault = true;
   faultMessage = message;
   Serial.println("FAULT: " + message);
+}
+
+// --- Emergency stop ---
+// Set by the interrupt, consumed by loop(). The ISR itself cuts the drill relay
+// with a direct register write (safe from interrupt context, and immediate even
+// if loop() is busy). The steppers only ever step from loop() (cycle and jog),
+// so they stop on the very next pass, where loop() latches a fault.
+volatile bool estopTripped = false;
+
+void IRAM_ATTR estopISR() {
+  if (drillsActiveHigh) {
+    GPIO.out_w1tc = (1UL << drills);
+  } else {
+    GPIO.out_w1ts = (1UL << drills);
+  }
+  estopTripped = true;
+}
+
+// True while the E-stop circuit is open (button pressed or wire broken).
+bool isEstopActive() {
+  return digitalRead(estop_pin) == HIGH;
 }
 
 AccelStepper zAxisStepper(AccelStepper::DRIVER, z_axis_step, z_axis_dir);
@@ -168,12 +194,13 @@ const int xAxisAccelerationDrilling = 2000; // Acceleration of X axis while dril
 const int xAxisAccelerationHoming = 2000; // Acceleration of X axis while moving
 int xAxisMoveDistance = -2820; // How far the X axis moves while drilling
 
-// WiFi credentials
-const char* ssid = "FactreeOfficev3"; // Case-sensitive: lowercase "v"
-const char* password = "Graham3139";
+// WiFi credentials, Factree server and machine key: saved on the machine from
+// its own web page (Factree settings), kept in flash. See include/factree.h.
+// None are written here: the repository is public.
 
-// Fallback portal: if the WiFi above can't be joined at boot, the drill creates
-// its own open network (no password) and serves the page there.
+// Fallback portal: if no WiFi is set, or it can't be joined at boot, the drill
+// creates its own open network (no password) and serves the page there, where
+// the WiFi can be entered.
 const char* portalSsid = "98CellDrill";
 DNSServer dnsServer;
 bool portalActive = false;
@@ -269,6 +296,8 @@ void loadSettings() {
                  settingsText(currentSettings()));
 }
 
+void factreeFillPage(String &html); // Defined in factree.h
+
 // HTML page from include/webpage.h and style.h
 String getHTML() {
   String html(DRILL_CONTROL_HTML);
@@ -296,25 +325,50 @@ String getHTML() {
   html.replace("%XAXIS_DIR%", String(x_axis_dir));
   html.replace("%XAXIS_HOME%", String(x_axis_home));
   html.replace("%START_BUTTON%", String(start_button));
-  
+  html.replace("%ESTOP%", String(estop_pin));
+  factreeFillPage(html); // Last: it inserts values typed on the page
+
   return html;
 }
 // Set while an update downloads. loop() keeps running meanwhile, so this stops a
 // cycle or jog starting that the reboot would cut off.
 bool otaActive = false;
+// Set while the Factree settings are saved, or the machine restarts for new
+// WiFi: a cycle or jog may not start meanwhile (a flash write stalls the
+// steppers). See handleSettings() in factree.h.
+volatile bool settingsBusy = false;
 bool jogIsActive(); // Defined in jog.h
 
+// Reporting trays to the Factree server: needs the machine state above
+#include <factree.h>
+
+// Releases are published to FactreeTech production: tools/copy_firmware.py
+// writes them into HHjsFrontEnd/public/firmware/98CellDrill, which goes live
+// with the next production frontend deploy. A file that isn't there does not
+// 404: the site's catch-all answers 200 with index.html, so both the
+// version file and the image are checked before anything is flashed.
+const char *otaVersionUrl = "https://tech.factree.com.au/firmware/98CellDrill/version.json";
+const int otaMinImageBytes = 100000; // index.html is ~1 KB, a real image ~1.2 MB
+
 void runOTA() {
-  String versionUrl = "http://hh.factree.com.au/firmware/98CellDrill/version.json";
+  WiFiClientSecure otaClient;
+  otaClient.setInsecure(); // As factree.h: certificate pinning is a follow-up
   HTTPClient http;
   Serial.println("Checking for firmware update...");
-  http.begin(versionUrl);
+  http.begin(otaClient, otaVersionUrl);
   int httpCode = http.GET();
   Serial.print("HTTP code for version.json: ");
   Serial.println(httpCode);
   if (httpCode == 200) {
     String payload = http.getString();
     Serial.println("version.json: " + payload);
+    payload.trim();
+    if (!payload.startsWith("{") || payload.indexOf("\"version\":") < 0 ||
+        payload.indexOf("\"firmware_url\":") < 0) {
+      server.send(200, "text/plain", "No firmware published yet (the server sent no version file).");
+      http.end();
+      return;
+    }
     int vIdx = payload.indexOf("\"version\":");
     int vStart = payload.indexOf('"', vIdx + 10) + 1;
     int vEnd = payload.indexOf('"', vStart);
@@ -332,11 +386,20 @@ void runOTA() {
     Serial.println("Firmware URL: " + firmwareUrl);
     http.end();
     // Download and update firmware
-    WiFiClient client;
-    http.begin(firmwareUrl);
+    if (!firmwareUrl.startsWith("https://") || !firmwareUrl.endsWith(".bin")) {
+      server.send(200, "text/plain", "version.json names no firmware image.");
+      return;
+    }
+    http.begin(otaClient, firmwareUrl);
     int fwCode = http.GET();
     if (fwCode == 200) {
       int contentLength = http.getSize();
+      if (contentLength < otaMinImageBytes) {
+        Serial.println("Firmware too small: " + String(contentLength) + " bytes");
+        server.send(200, "text/plain", "The server sent no firmware image (" + String(contentLength) + " bytes).");
+        http.end();
+        return;
+      }
       bool canBegin = Update.begin(contentLength);
       if (canBegin) {
         Serial.println("Begin OTA update...");
@@ -402,7 +465,9 @@ bool logWebRequest(WebServer &srv, Middleware::Callback next) {
                 http_method_str(srv.method()) + " " + srv.uri().substring(0, 80);
   for (int i = 0; i < srv.args(); i++) {
     if (srv.argName(i) == "plain") continue; // Raw copy of the request body
-    line += " " + srv.argName(i).substring(0, 32) + "=" + srv.arg(i).substring(0, 32);
+    bool secret = srv.argName(i) == "wifipass" || srv.argName(i) == "key"; // Never logged
+    line += " " + srv.argName(i).substring(0, 32) + "=" +
+            (secret ? String(srv.arg(i).length() ? "***" : "") : srv.arg(i).substring(0, 32));
   }
   Serial.println(line); // Before the handler: a successful OTA never returns
   unsigned long startedAt = millis();
@@ -633,22 +698,35 @@ void setup() {
   pinMode(drills, OUTPUT);
   setDrills(false);
 
+  // E-stop: armed before WiFi so it is live for the whole of startup. RISING =
+  // the NC circuit opening. loop() also polls the level, so an E-stop that is
+  // already pressed at power-on (no edge to catch) still latches a fault.
+  pinMode(estop_pin, INPUT_PULLUP);
+  attachInterrupt(digitalPinToInterrupt(estop_pin), estopISR, RISING);
+
   zAxisStepper.setPinsInverted(z1InvertDir, false, false);
   zAxisStepper2.setPinsInverted(z2InvertDir, false, false);
 
   loadSettings();
+  factreeBegin(); // WiFi and Factree settings, trays not yet sent
 
-  // WiFi setup
+  // WiFi setup. Not persistent: the WiFi library would otherwise write its own
+  // copy to flash on every begin(), and flash writes stall the steppers.
+  WiFi.persistent(false);
   WiFi.mode(WIFI_STA);
-  Serial.print("Connecting to WiFi: ");
-  WiFi.begin(ssid, password);
-  unsigned long startAttemptTime = millis();
-  const unsigned long wifiTimeout = 8000; // 8 seconds to connect
-  while (WiFi.status() != WL_CONNECTED && millis() - startAttemptTime < wifiTimeout) {
-    delay(500);
-    Serial.print(".");
+  if (factreeConfig.ssid.length()) {
+    Serial.print("Connecting to WiFi: " + factreeConfig.ssid);
+    WiFi.begin(factreeConfig.ssid.c_str(), factreeConfig.wifiPass.c_str());
+    unsigned long startAttemptTime = millis();
+    const unsigned long wifiTimeout = 8000; // 8 seconds to connect
+    while (WiFi.status() != WL_CONNECTED && millis() - startAttemptTime < wifiTimeout) {
+      delay(500);
+      Serial.print(".");
+    }
+    Serial.println();
+  } else {
+    Serial.println("No WiFi set - enter it on the drill's page over its setup network");
   }
-  Serial.println();
   if (WiFi.status() == WL_CONNECTED) {
     Serial.print("Connected! IP address: ");
     Serial.println(WiFi.localIP());
@@ -684,13 +762,21 @@ void setup() {
   server.on("/start", HTTP_POST, handleStart); // <-- Add this line
   server.on("/clearfault", HTTP_POST, []() {
     String cleared;
+    bool estopOpen = false;
     motionCall([&]() {
+      estopOpen = isEstopActive();
+      if (estopOpen) return; // The fault stays latched
       if (machineFault) {
         cleared = faultMessage;
         machineFault = false;
         faultMessage = "";
       }
     });
+    if (estopOpen) {
+      server.send(409, "text/plain",
+                  "E-stop is still pressed (or its wiring is open) - release it before clearing the fault.");
+      return;
+    }
     if (cleared.length()) Serial.println("Fault cleared by operator: " + cleared);
     server.sendHeader("Location", "/");
     server.send(303);
@@ -700,6 +786,8 @@ void setup() {
     motionCall([&]() { status = startButtonStatus; });
     server.send(200, "text/plain", status);
   });
+  server.on("/run", handleRun);           // Factree run and sync state, JSON
+  server.on("/settings", HTTP_POST, handleSettings);
   server.on("/machinestatus", []() {
     String status;
     motionCall([&]() { status = machineStatus; });
@@ -714,6 +802,10 @@ void setup() {
     }
     server.send(404, "text/plain", "Not found");
   });
+  // By default handleClient() sleeps 1 ms on every call with no client waiting.
+  // The web task already yields with vTaskDelay(1), so that sleep only slows
+  // the page (it no longer touches the steppers, which run on the other core).
+  server.enableDelay(false);
   server.begin();
   if (portalActive) {
     Serial.println("Web server started: http://" + WiFi.softAPIP().toString());
@@ -724,9 +816,10 @@ void setup() {
   }
   motionCallBegin();
   // Stack sized for the OTA download, which runs in this task
-  if (xTaskCreatePinnedToCore(webTask, "web", 12288, nullptr, 1, nullptr, 0) != pdPASS) {
+  if (xTaskCreatePinnedToCore(webTask, "web", 16384, nullptr, 1, nullptr, 0) != pdPASS) {
     Serial.println("Failed to start web task - page not reachable");
   }
+  factreeStartTask(); // Core 0, so motion never waits on the network
 }
 
 int drillRowCounter = 0;
@@ -863,12 +956,27 @@ bool zClearForX() {
 #include <jog.h>
 
 void loop() {
+  // E-stop first, before anything can step: the ISR has already cut the drills;
+  // latch a fault here so runJog() and the block below halt all motion and
+  // abort the cycle. The fault stays latched after the button is released
+  // until the operator clears it.
+  if (estopTripped || isEstopActive()) {
+    estopTripped = false;
+    setDrills(false);
+    if (!machineFault) {
+      raiseFault("E-stop pressed (GPIO" + String(estop_pin) + ")");
+    }
+  }
+
   runMotionCalls(); // Requests from the web task
   updateSwitchMonitors();
-  runJog();
+  runJog(); // Stops any jog while a fault is latched
 
   // Start drilling if button pressed or web start
   bool startRequested = isStartButtonPressed() || webStartFlag;
+  // Always consume the web request, so a Start pressed mid-cycle is dropped
+  // rather than queued to launch a second cycle when this one finishes.
+  webStartFlag = false;
   if (startRequested && machineFault) {
     webStartFlag = false; // Refuse until the fault is acknowledged
   } else if (startRequested && drillState == DRILL_IDLE) {
@@ -1000,7 +1108,12 @@ void loop() {
       if (!xHomingActive) {
         drillState = DRILL_IDLE;
         drillRowCounter = 0;
+        factreeCycleCompleted(); // One tray drilled (a fault never gets here)
       }
       break;
   }
+
+  // Report trays and save the unsent ones to flash, only when nothing moves
+  factreeLoop(drillState == DRILL_IDLE && !jogActive && !webStartFlag && !otaActive &&
+              !settingsBusy);
 }
